@@ -57,13 +57,17 @@
         master_ip_address: "{{ ansible_default_ipv4['address'] }}"
       when: master_ip_address_configured is not defined
 
+    - set_fact:
+        pod_network_cidr_args: " --pod-network-cidr={{ pod_network_cidr }}"
+      when: pod_network_cidr is defined and pod_network_plugin == 'calico'
+
     - name: Save master_ip_address
       shell: "echo master_ip_address{{ ':' }} {{ master_ip_address }} > cfg/{{ cluster_name }}/master_ip_address.yml"
       delegate_to: 127.0.0.1
       become: false
 
     - name: Initialize master
-      command: kubeadm init --token {{ admission_token }}
+      command: kubeadm init --token {{ admission_token }} {{ pod_network_cidr_args }}
       args:
         creates: /etc/kubernetes/pki # Not 100% sure that the creates clause is correct
       register: master_init
@@ -84,8 +88,19 @@
     # Implements Step 3 of http://kubernetes.io/docs/getting-started-guides/kubeadm/
     # (3/4) Installing a pod network
 
+    - name: Install pod network - rbac kdd
+      command: /usr/bin/kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f {{ pod_network_rbac_yamlfile }}
+
+      register: pod_network - rbac kdd
+      tags:
+        - master
+        - network
+      ignore_errors: true
+      when: pod_network_plugin == 'calico'
+
     - name: Install pod network
-      command: /usr/bin/kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f https://git.io/weave-kube-1.6
+      command: /usr/bin/kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f {{ pod_network_yamlfile }}
+
       register: pod_network
       tags:
         - master
@@ -96,11 +111,20 @@
         var: pod_network.stdout_lines        
 
     - name: Wait for Kube-DNS pod running
-      shell: "kubectl --kubeconfig /etc/kubernetes/admin.conf get pods --all-namespaces | grep kube-dns"
+      shell: "kubectl --kubeconfig /etc/kubernetes/admin.conf get pods --all-namespaces | grep {{ kubernetes_dns_pod }}"
       register: result
       until: result.stdout.find("Running") != -1
       retries: 30
       delay: 10        
+
+    - name: Read CA Cert hash from kubernetes PKI
+      shell: "openssl x509 -pubkey -in /etc/kubernetes/pki/ca.crt | openssl rsa -pubin -outform der 2>/dev/null | openssl dgst -sha256 -hex | sed 's/^.* //'"
+      register: ca_cert_hash
+
+    - name: Save ca_cert_hash
+      shell: "echo ca_cert_hash{{ ':' }} {{ ca_cert_hash.stdout }} > cfg/{{ cluster_name }}/ca_cert_hash.yml"
+      delegate_to: 127.0.0.1
+      become: false
 
 # Implements Step 4 of http://kubernetes.io/docs/getting-started-guides/kubeadm/
 # (4/4) Joining your nodes
@@ -114,7 +138,10 @@
     - name: Read token from file
       include_vars: cfg/{{ cluster_name }}/token.yml
       
-    - name: Read master_ip_address from file
+    - name: Read CA cert hash from file
+      include_vars: cfg/{{ cluster_name }}/ca_cert_hash.yml
+
+      - name: Read master_ip_address from file
       include_vars: cfg/{{ cluster_name }}/master_ip_address.yml
 
   tasks:
@@ -128,7 +155,7 @@
       run_once: true
 
     - name: Join nodes to cluster
-      command: kubeadm join --token {{ admission_token }} {{ master_ip_address }}:6443
+      command: kubeadm join --token {{ admission_token }} {{ master_ip_address }}:6443 --discovery-token-ca-cert-hash sha256:{{ ca_cert_hash }}
       args:
         creates: /etc/kubernetes/kubelet.conf # Not 100% sure that the creates clause is correct
       register: node_join
